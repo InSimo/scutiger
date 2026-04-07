@@ -15,6 +15,7 @@ extern crate libc;
 extern crate passwd;
 extern crate scutiger_core;
 extern crate scutiger_lfs;
+extern crate serde_json;
 extern crate sha2;
 extern crate tempfile;
 
@@ -27,6 +28,7 @@ use git2::Repository;
 use scutiger_core::errors::{Error, ErrorKind, ExitStatus};
 use scutiger_lfs::backend::local::LocalBackend;
 use scutiger_lfs::processor::{Mode, PktLineHandler, Processor};
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,10 @@ struct Program<'p> {
     operation: String,
     lfs_path: PathBuf,
     umask: u32,
+    /// Transfers advertised to the client, in preference order.
+    transfers: Vec<String>,
+    /// Parsed JSON from git-lfs-authenticate, used for authenticate command responses.
+    auth_json: Option<serde_json::Value>,
 }
 
 impl<'p> Program<'p> {
@@ -47,12 +53,68 @@ impl<'p> Program<'p> {
     fn new(repo: &'p Repository, operation: String) -> Self {
         let mut lfs_path = repo.path().to_path_buf();
         lfs_path.push("lfs");
+
+        // Try to run git-lfs-authenticate from the same directory as our executable
+        // to discover supported transfers and their configuration.
+        let (transfers, auth_json) = Self::discover_transfers(repo.path(), &operation);
+
         Program {
             repo,
             operation,
             lfs_path,
             umask: 0o077,
+            transfers,
+            auth_json,
         }
+    }
+
+    /// Runs git-lfs-authenticate from the same directory as our binary,
+    /// parses the JSON output, and extracts the transfers list.
+    fn discover_transfers(repo_path: &Path, operation: &str) -> (Vec<String>, Option<serde_json::Value>) {
+        let exe_dir = match env::current_exe() {
+            Ok(p) => match p.parent() {
+                Some(d) => d.to_path_buf(),
+                None => return (vec!["ssh".to_string()], None),
+            },
+            Err(_) => return (vec!["ssh".to_string()], None),
+        };
+
+        let auth_exe = exe_dir.join("git-lfs-authenticate");
+        if !auth_exe.exists() {
+            return (vec!["ssh".to_string()], None);
+        }
+
+        let output = match process::Command::new(&auth_exe)
+            .arg(repo_path.to_str().unwrap_or(""))
+            .arg(operation)
+            .output()
+        {
+            Ok(o) if o.status.success() => o.stdout,
+            _ => return (vec!["ssh".to_string()], None),
+        };
+
+        let json: serde_json::Value = match serde_json::from_slice(&output) {
+            Ok(v) => v,
+            Err(_) => return (vec!["ssh".to_string()], None),
+        };
+
+        // Extract transfer names from the "transfers" array.
+        let transfers = match json.get("transfers").and_then(|t| t.as_array()) {
+            Some(arr) => {
+                let names: Vec<String> = arr.iter()
+                    .filter_map(|entry| entry.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .collect();
+                if names.is_empty() {
+                    vec!["ssh".to_string(), "basic".to_string()]
+                } else {
+                    names
+                }
+            }
+            // JSON parsed but no transfers array — default to ssh,basic
+            None => vec!["ssh".to_string(), "basic".to_string()],
+        };
+
+        (transfers, Some(json))
     }
 
     /// Runs this main program and generate a programmatically testable result.
@@ -67,7 +129,8 @@ impl<'p> Program<'p> {
         let mut handler = PktLineHandler::new(input, output);
         self.send_capabilities(&mut handler)?;
         let backend = Box::new(LocalBackend::new(&self.lfs_path, self.umask, timestamp));
-        let mut processor = Processor::new(handler, backend);
+        let mut processor = Processor::new(handler, backend)
+            .with_auth_json(self.auth_json.clone());
         match self.operation.as_str() {
             "upload" => processor.process_commands(Mode::Upload),
             "download" => processor.process_commands(Mode::Download),
@@ -80,6 +143,11 @@ impl<'p> Program<'p> {
         handler: &mut PktLineHandler<R, W>,
     ) -> Result<(), Error> {
         handler.send(b"version=1\n")?;
+        // Only advertise transfers when there's something beyond the default "ssh".
+        if self.transfers.len() > 1 || (self.transfers.len() == 1 && self.transfers[0] != "ssh") {
+            let line = format!("transfers={}\n", self.transfers.join(","));
+            handler.send(line.as_bytes())?;
+        }
         handler.flush()?;
         Ok(())
     }

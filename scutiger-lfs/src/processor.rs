@@ -344,16 +344,85 @@ impl<'a, R: io::Read, H: digest::Digest + io::Write> io::Read for HashingReader<
 pub struct Processor<'a, R: io::Read, W: io::Write> {
     handler: PktLineHandler<R, W>,
     backend: Box<dyn Backend + 'a>,
+    /// Parsed JSON from git-lfs-authenticate, used for authenticate command responses.
+    auth_json: Option<serde_json::Value>,
 }
 
 impl<'a, R: io::Read, W: io::Write> Processor<'a, R, W> {
     pub fn new(handler: PktLineHandler<R, W>, backend: Box<dyn Backend + 'a>) -> Self {
-        Processor { handler, backend }
+        Processor { handler, backend, auth_json: None }
+    }
+
+    pub fn with_auth_json(mut self, auth_json: Option<serde_json::Value>) -> Self {
+        self.auth_json = auth_json;
+        self
     }
 
     fn version(&mut self) -> Result<Status, Error> {
         self.handler.read_to_flush()?;
         Ok(Status::new_success(vec![]))
+    }
+
+    /// Handles the authenticate command. Reads the requested transfer name
+    /// from args, looks it up in the stored auth JSON, and returns the
+    /// appropriate config or auth info.
+    fn authenticate(&mut self) -> Result<Status, Error> {
+        let args = ArgumentParser::parse(&self.handler.read_to_flush()?)?;
+        let transfer = match args.get(b"transfer" as &[u8]) {
+            Some(v) => String::from_utf8_lossy(v).to_string(),
+            None => return self.error(400, "missing transfer argument"),
+        };
+
+        let auth_json = match &self.auth_json {
+            Some(json) => json.clone(),
+            None => return self.error(404, "no authenticate data available"),
+        };
+
+        // Look up the requested transfer in the transfers array.
+        let response = if transfer == "basic" {
+            // For basic: return href/header from the top-level JSON.
+            let mut resp = serde_json::Map::new();
+            if let Some(href) = auth_json.get("href") {
+                resp.insert("href".to_string(), href.clone());
+            }
+            if let Some(header) = auth_json.get("header") {
+                resp.insert("header".to_string(), header.clone());
+            }
+            if let Some(exp) = auth_json.get("expires_in") {
+                resp.insert("expires_in".to_string(), exp.clone());
+            }
+            if let Some(exp) = auth_json.get("expires_at") {
+                resp.insert("expires_at".to_string(), exp.clone());
+            }
+            serde_json::Value::Object(resp)
+        } else {
+            // For custom transfers: find the matching entry and return its config.
+            match auth_json.get("transfers").and_then(|t| t.as_array()) {
+                Some(transfers) => {
+                    match transfers.iter().find(|entry| {
+                        entry.get("name").and_then(|n| n.as_str()) == Some(&transfer)
+                    }) {
+                        Some(entry) => {
+                            let mut resp = serde_json::Map::new();
+                            if let Some(config) = entry.get("config") {
+                                resp.insert("config".to_string(), config.clone());
+                            }
+                            if let Some(exp) = auth_json.get("expires_in") {
+                                resp.insert("expires_in".to_string(), exp.clone());
+                            }
+                            serde_json::Value::Object(resp)
+                        }
+                        None => return self.error(404, &format!("transfer {:?} not found", transfer)),
+                    }
+                }
+                None => return self.error(404, &format!("transfer {:?} not configured", transfer)),
+            }
+        };
+
+        let json_bytes = serde_json::to_vec(&response)
+            .map_err(|e| Error::from_message(ErrorKind::ParseError, e.to_string()))?;
+
+        Ok(Status::new_success(vec![Bytes::from(json_bytes)]))
     }
 
     fn error(&self, code: u32, msg: &str) -> Result<Status, Error> {
@@ -696,6 +765,7 @@ impl<'a, R: io::Read, W: io::Write> Processor<'a, R, W> {
                 (b"list-lock", None, Mode::Download) => self.list_locks(false),
                 (b"list-lock", None, Mode::Upload) => self.list_locks(true),
                 (b"unlock", Some(id), Mode::Upload) => self.unlock(id),
+                (b"authenticate", None, _) => self.authenticate(),
                 (b"quit", None, _) => {
                     self.handler.send_status(Status::success())?;
                     return Ok(());
