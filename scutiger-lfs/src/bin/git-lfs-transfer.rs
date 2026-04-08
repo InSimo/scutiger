@@ -79,23 +79,17 @@ impl<'p> Program<'p> {
             Err(_) => return (vec!["ssh".to_string()], None),
         };
 
-        let auth_exe = exe_dir.join("git-lfs-authenticate");
-        if !auth_exe.exists() {
-            return (vec!["ssh".to_string()], None);
-        }
+        // Try git-lfs-authenticate command first, then fall back to
+        // .lfs-authenticate.json file in the repository.
+        let json_data = Self::run_authenticate_command(&exe_dir, repo_path, operation)
+            .or_else(|| Self::read_authenticate_file(repo_path));
 
-        let output = match process::Command::new(&auth_exe)
-            .arg(repo_path.to_str().unwrap_or(""))
-            .arg(operation)
-            .output()
-        {
-            Ok(o) if o.status.success() => o.stdout,
-            _ => return (vec!["ssh".to_string()], None),
-        };
-
-        let json: serde_json::Value = match serde_json::from_slice(&output) {
-            Ok(v) => v,
-            Err(_) => return (vec!["ssh".to_string()], None),
+        let json: serde_json::Value = match json_data {
+            Some(data) => match serde_json::from_slice(&data) {
+                Ok(v) => v,
+                Err(_) => return (vec!["ssh".to_string()], None),
+            },
+            None => return (vec!["ssh".to_string()], None),
         };
 
         // Extract transfer names from the "transfers" array.
@@ -136,6 +130,31 @@ impl<'p> Program<'p> {
             "download" => processor.process_commands(Mode::Download),
             _ => Err(Error::new_simple(ErrorKind::UnknownCommand)),
         }
+    }
+
+    /// Runs git-lfs-authenticate from the same directory as our binary.
+    fn run_authenticate_command(exe_dir: &Path, repo_path: &Path, operation: &str) -> Option<Vec<u8>> {
+        let auth_exe = exe_dir.join("git-lfs-authenticate");
+        if !auth_exe.exists() {
+            return None;
+        }
+        match process::Command::new(&auth_exe)
+            .arg(repo_path.to_str().unwrap_or(""))
+            .arg(operation)
+            .output()
+        {
+            Ok(o) if o.status.success() => Some(o.stdout),
+            _ => None,
+        }
+    }
+
+    /// Reads .lfs-authenticate.json directly from the git repository.
+    /// This allows administrators to configure transfer negotiation by
+    /// placing a JSON file in the bare repository, without needing a
+    /// git-lfs-authenticate script.
+    fn read_authenticate_file(repo_path: &Path) -> Option<Vec<u8>> {
+        let auth_file = repo_path.join(".lfs-authenticate.json");
+        fs::read(&auth_file).ok()
     }
 
     fn send_capabilities<R: io::Read, W: io::Write>(
